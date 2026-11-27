@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>モンティ・ホール高速並列シミュレーター</title>
+<style>
+:root{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;color:#172033;background:#f4f7fb}
+*{box-sizing:border-box}body{margin:0;padding:22px}main{max-width:1100px;margin:auto}
+h1{font-size:clamp(1.5rem,4vw,2.2rem);margin:0 0 6px}.sub{color:#5d687b;margin:0 0 20px}
+.card{background:white;border:1px solid #e0e6ef;border-radius:16px;padding:18px;margin:14px 0;box-shadow:0 4px 18px #182b4b0a}
+.settings{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:14px}
+label{display:block;font-weight:650;font-size:.92rem}input{width:100%;margin-top:7px;padding:11px;border:1px solid #cbd5e1;border-radius:9px;font:inherit}
+.actions{display:flex;gap:9px;flex-wrap:wrap;margin-top:15px}button{border:0;border-radius:9px;padding:11px 17px;font:inherit;font-weight:700;cursor:pointer;background:#2457d6;color:white}button.secondary{background:#e8edf5;color:#26344b}button:disabled{opacity:.45;cursor:not-allowed}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px}.stat{background:#f6f8fc;border-radius:12px;padding:13px}.stat span{display:block;color:#68758a;font-size:.83rem}.stat strong{font-size:1.45rem;font-variant-numeric:tabular-nums}
+.bar{height:12px;background:#e8edf5;border-radius:99px;overflow:hidden;margin:10px 0}.bar>div{height:100%;width:0;background:#2563eb;transition:width .08s}
+canvas{width:100%;height:310px;display:block} .legend{display:flex;gap:16px;flex-wrap:wrap;font-size:.9rem;color:#4b5563}.dot{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:5px}
+table{border-collapse:collapse;width:100%;font-size:.9rem}th,td{text-align:right;padding:9px;border-bottom:1px solid #edf0f5;font-variant-numeric:tabular-nums}th:first-child,td:first-child{text-align:left}
+.tablewrap{overflow:auto;max-height:330px}.muted{color:#6b7280;font-size:.88rem}.status{font-weight:700}.notice{background:#fff8e6;border:1px solid #f4dfaa;padding:11px;border-radius:10px;color:#6c5010;font-size:.9rem}
+@media(max-width:600px){body{padding:12px}.card{padding:14px}canvas{height:250px}}
+</style>
+</head>
+<body>
+<main>
+<h1>モンティ・ホール高速並列シミュレーター</h1>
+<p class="sub">複数の独立したグループをWeb Workerで並列実行し、結果をリアルタイムに合算します。</p>
+
+<section class="card">
+<h2>シミュレーション設定</h2>
+<div class="settings">
+<label>グループ数<input id="groups" type="number" min="1" max="64" value="4"></label>
+<label>総試行回数<input id="target" type="number" min="1" max="1000000000" value="1000000"></label>
+<label>1回の更新単位<input id="batch" type="number" min="100" max="20000" step="100" value="100"></label>
+</div>
+<p class="muted">グループ数は1〜64、総試行回数は1〜10億回まで指定できます。端末の性能・ブラウザのメモリにより実用上の上限は異なります。</p>
+<div class="actions">
+<button id="start">開始</button><button class="secondary" id="pause" disabled>一時停止</button><button class="secondary" id="resume" disabled>再開</button><button class="secondary" id="reset">リセット</button><button class="secondary" id="csv" disabled>CSV保存</button>
+</div>
+<div class="bar"><div id="progress"></div></div>
+<div class="muted"><span id="progressText">0 / 1,000,000 回 (0.00%)</span>　<span id="status" class="status">待機中</span></div>
+</section>
+
+<section class="card">
+<h2>全体の結果</h2>
+<div class="stats">
+<div class="stat"><span>完了試行回数</span><strong id="done">0</strong></div>
+<div class="stat"><span>変更しない：当たり率</span><strong id="stayRate">—</strong></div>
+<div class="stat"><span>変更する：当たり率</span><strong id="switchRate">—</strong></div>
+<div class="stat"><span>処理速度</span><strong id="speed">—</strong></div>
+<div class="stat"><span>経過時間</span><strong id="elapsed">0.0秒</strong></div>
+</div>
+<p id="wins" class="muted">変更なしの当たり：0回 ／ 変更ありの当たり：0回</p>
+</section>
+
+<section class="card">
+<h2>当たり確率の推移</h2>
+<div class="legend"><span><i class="dot" style="background:#2563eb"></i>変更しない</span><span><i class="dot" style="background:#e05252"></i>変更する</span><span><i class="dot" style="background:#64748b"></i>理論値（33.3% / 66.7%）</span></div>
+<canvas id="chart" width="1000" height="310" aria-label="試行回数に対する当たり確率のグラフ"></canvas>
+<p class="muted">各試行の結果はグループから受信して順次集計します。画面描画は端末への負荷を抑えるため、最大約20,000点に間引いて表示します。</p>
+</section>
+
+<section class="card">
+<h2>グループ別の進捗</h2>
+<div class="tablewrap"><table><thead><tr><th>グループ</th><th>試行回数</th><th>変更なし当たり</th><th>変更あり当たり</th><th>進捗</th></tr></thead><tbody id="groupRows"><tr><td colspan="5" class="muted">開始するとグループごとの結果が表示されます。</td></tr></tbody></table></div>
+</section>
+<p class="notice">注意：このシミュレーターは確率実験用です。標準的なモンティ・ホール問題（司会者は必ずハズレの扉を開け、必ず変更の機会を提示する）を仮定しています。</p>
+</main>
+<script>
+(() => {
+const $ = id => document.getElementById(id);
+const fmt = n => Math.round(n).toLocaleString('ja-JP');
+let workers=[], groupData=[], targetTotal=0, totalDone=0, stayWins=0, switchWins=0;
+let startedAt=0, elapsedBefore=0, timer=null, running=false, paused=false, history=[], csvRows=[];
+let lastUi=0, workerBlobUrl=null;
+
+const workerCode = `
+self.onmessage = e => {
+ const {groupId, count, batchSize} = e.data;
+ let done=0, stay=0, change=0;
+ while(done<count){
+  const size=Math.min(batchSize,count-done);
+  const a=new Uint8Array(size), b=new Uint8Array(size);
+  for(let i=0;i<size;i++){
+   const prize=(Math.random()*3)|0;
+   const choice=(Math.random()*3)|0;
+   const stayWin=(choice===prize);
+   // 司会者がハズレを開けた後、変更すると元の選択以外の未開封扉を選ぶ。
+   // 3扉では変更後の当たりは、最初の選択がハズレだった場合と一致する。
+   const switchWin=!stayWin;
+   a[i]=stayWin?1:0; b[i]=switchWin?1:0;
+   if(stayWin)stay++; if(switchWin)change++;
+  }
+  done+=size;
+  self.postMessage({groupId, n:size, stay:a, change:b, done, stayWins:stay, switchWins:change},[a.buffer,b.buffer]);
+ }
+ self.postMessage({groupId, finished:true});
+};`;
+
+function makeChart(){
+ const c=$('chart'),ctx=c.getContext('2d'),w=c.width,h=c.height;
+ ctx.clearRect(0,0,w,h);
+ const L=58,R=18,T=18,B=38, pw=w-L-R,ph=h-T-B;
+ ctx.font='12px system-ui';ctx.fillStyle='#64748b';ctx.strokeStyle='#e5eaf1';ctx.lineWidth=1;
+ for(let p=0;p<=100;p+=20){const y=T+ph*(1-p/100);ctx.beginPath();ctx.moveTo(L,y);ctx.lineTo(w-R,y);ctx.stroke();ctx.fillText(p+'%',8,y+4);}
+ ctx.fillText('試行回数 →',w-105,h-9);
+ const max=Math.max(targetTotal,1);
+ const xFor=n=>L+pw*n/max, yFor=v=>T+ph*(1-v);
+ [[1/3,'#64748b'],[2/3,'#64748b']].forEach(([v,col])=>{ctx.setLineDash([5,5]);ctx.strokeStyle=col;ctx.beginPath();ctx.moveTo(L,yFor(v));ctx.lineTo(w-R,yFor(v));ctx.stroke();});ctx.setLineDash([]);
+ const draw=(idx,color)=>{if(history.length<1)return;ctx.strokeStyle=color;ctx.lineWidth=2;ctx.beginPath();history.forEach((p,i)=>{const x=xFor(p.n),y=yFor(p[idx]);if(i===0)ctx.moveTo(x,y);else ctx.lineTo(x,y)});ctx.stroke();};
+ draw('stay','#2563eb');draw('change','#e05252');
+}
+function recordPoint(){
+ const point={n:totalDone,stay:totalDone?stayWins/totalDone:0,change:totalDone?switchWins/totalDone:0};
+ const maxPoints=20000;
+ if(history.length<maxPoints) history.push(point);
+ else if(totalDone===targetTotal || totalDone%Math.max(1,Math.floor(targetTotal/maxPoints))===0) history.push(point);
+ if(history.length>maxPoints+2) history=history.filter((_,i)=>i%2===0);
+}
+function render(){
+ $('done').textContent=fmt(totalDone);
+ $('stayRate').textContent=totalDone?(stayWins/totalDone*100).toFixed(3)+'%':'—';
+ $('switchRate').textContent=totalDone?(switchWins/totalDone*100).toFixed(3)+'%':'—';
+ $('wins').textContent=`変更なしの当たり：${fmt(stayWins)}回 ／ 変更ありの当たり：${fmt(switchWins)}回`;
+ const pct=targetTotal?totalDone/targetTotal*100:0;
+ $('progress').style.width=Math.min(100,pct)+'%';
+ $('progressText').textContent=`${fmt(totalDone)} / ${fmt(targetTotal)} 回 (${pct.toFixed(2)}%)`;
+ const sec=(elapsedBefore+(running?performance.now()-startedAt:0))/1000;
+ $('elapsed').textContent=sec.toFixed(1)+'秒';
+ $('speed').textContent=sec>0?fmt(totalDone/sec)+'回/秒':'—';
+ groupData.forEach((g,i)=>{
+  const row=$('groupRows').rows[i];if(!row)return;
+  row.cells[1].textContent=fmt(g.done);row.cells[2].textContent=fmt(g.stay);row.cells[3].textContent=fmt(g.change);
+  row.cells[4].textContent=(g.target?g.done/g.target*100:0).toFixed(1)+'%';
+ });
+ makeChart();
+}
+function createRows(count){
+ $('groupRows').innerHTML='';
+ groupData=Array.from({length:count},(_,i)=>({done:0,stay:0,change:0,segmentStay:0,segmentChange:0,target:Math.floor(targetTotal/count)+(i<targetTotal%count?1:0)}));
+ groupData.forEach((g,i)=>{const tr=document.createElement('tr');[document.createElement('td'),...Array.from({length:4},()=>document.createElement('td'))].forEach(td=>tr.appendChild(td));tr.cells[0].textContent='グループ '+(i+1);$('groupRows').appendChild(tr);});
+}
+function setButtons(state){
+ $('start').disabled=state!=='idle';$('pause').disabled=state!=='running';$('resume').disabled=state!=='paused';$('csv').disabled=totalDone===0;
+}
+function cleanup(){workers.forEach(w=>w.terminate());workers=[];if(workerBlobUrl){URL.revokeObjectURL(workerBlobUrl);workerBlobUrl=null;}if(timer){clearInterval(timer);timer=null;}}
+function finish(){
+ running=false;paused=false;cleanup();setButtons('idle');$('status').textContent='完了';
+ elapsedBefore+=performance.now()-startedAt;render();
+}
+function onWorkerMessage(e){
+ const d=e.data;if(d.finished)return;
+ const g=groupData[d.groupId];g.done+=d.n;g.stay+=d.stayWins-g.segmentStay;g.change+=d.switchWins-g.segmentChange;g.segmentStay=d.stayWins;g.segmentChange=d.switchWins;
+ // 各試行の結果を合算し、履歴は全体の進行順で記録する
+ for(let i=0;i<d.n;i++){
+  totalDone++;stayWins+=d.stay[i];switchWins+=d.change[i];
+  if(totalDone%Math.max(1,Math.floor(targetTotal/20000))===0 || totalDone===targetTotal)recordPoint();
+ }
+ const now=performance.now();if(now-lastUi>100 || totalDone===targetTotal){lastUi=now;render();}
+ if(totalDone>=targetTotal){finish();}
+}
+function start(){
+ const groups=Number($('groups').value),target=Number($('target').value),batch=Number($('batch').value);
+ if(!Number.isInteger(groups)||groups<1||groups>64){alert('グループ数は1〜64で入力してください。');return;}
+ if(!Number.isSafeInteger(target)||target<1||target>1000000000){alert('試行回数は1〜1,000,000,000の整数で入力してください。');return;}
+ if(!Number.isInteger(batch)||batch<100||batch>20000){alert('更新単位は100〜20,000で入力してください。');return;}
+ cleanup();targetTotal=target;totalDone=stayWins=switchWins=0;history=[];csvRows=[];
+ createRows(groups);startedAt=performance.now();elapsedBefore=0;running=true;paused=false;
+ workerBlobUrl=URL.createObjectURL(new Blob([workerCode],{type:'text/javascript'}));
+ workers=groupData.map((g,i)=>{const w=new Worker(workerBlobUrl);w.onmessage=onWorkerMessage;w.onerror=err=>{console.error(err);$('status').textContent='エラー';};w.postMessage({groupId:i,count:g.target,batchSize:batch});return w;});
+ $('status').textContent='実行中';setButtons('running');render();
+}
+function pause(){if(!running)return;workers.forEach(w=>w.terminate());workers=[];running=false;paused=true;elapsedBefore+=performance.now()-startedAt;setButtons('paused');$('status').textContent='一時停止';}
+function resume(){
+ if(!paused)return;
+ const batch=Number($('batch').value);
+ workerBlobUrl=URL.createObjectURL(new Blob([workerCode],{type:'text/javascript'}));
+ workers=groupData.map((g,i)=>{const remaining=g.target-g.done;if(!remaining)return null;g.segmentStay=0;g.segmentChange=0;const w=new Worker(workerBlobUrl);w.onmessage=onWorkerMessage;w.onerror=err=>console.error(err);w.postMessage({groupId:i,count:remaining,batchSize:batch});return w;}).filter(Boolean);
+ startedAt=performance.now();running=true;paused=false;$('status').textContent='実行中';setButtons('running');
+}
+function reset(){
+ cleanup();running=paused=false;targetTotal=0;totalDone=stayWins=switchWins=0;history=[];groupData=[];elapsedBefore=0;
+ $('done').textContent='0';$('stayRate').textContent='—';$('switchRate').textContent='—';$('speed').textContent='—';$('elapsed').textContent='0.0秒';$('wins').textContent='変更なしの当たり：0回 ／ 変更ありの当たり：0回';$('progress').style.width='0%';$('progressText').textContent='0回';$('status').textContent='待機中';$('groupRows').innerHTML='<tr><td colspan="5" class="muted">開始するとグループごとの結果が表示されます。</td></tr>';setButtons('idle');makeChart();
+}
+function saveCsv(){
+ const lines=['試行回数,変更なし当たり率(%),変更あり当たり率(%)'];
+ history.forEach(p=>lines.push(`${p.n},${(p.stay*100).toFixed(6)},${(p.change*100).toFixed(6)}`));
+ const blob=new Blob(['\ufeff'+lines.join('\n')],{type:'text/csv;charset=utf-8'});
+ const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='monty-hall-results.csv';a.click();URL.revokeObjectURL(a.href);
+}
+$('start').onclick=start;$('pause').onclick=pause;$('resume').onclick=resume;$('reset').onclick=reset;$('csv').onclick=saveCsv;
+makeChart();setButtons('idle');
+})();
+</script>
+</body>
+</html>
